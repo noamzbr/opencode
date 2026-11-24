@@ -6,6 +6,7 @@ Change the model the session uses from its next model call on.
 
 Body:
 - `model: Model.Ref`
+- `metadata?: Record<string, unknown>`
 
 Returns: nothing
 
