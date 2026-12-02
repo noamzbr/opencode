@@ -52,6 +52,7 @@ export class Model implements LanguageModelV3 {
     const primary = kind === "primary"
     const branch = kind === "generate" || kind === "compaction"
     const sessionID = primary ? session : undefined
+    const subagent = primary && headers[RequestKind.SUBAGENT_HEADER] === "1"
     // Conversation branches copy their source session and keep the Claude prompt. OpenCode supplies their task as user input.
     const sourceID = primary ? headers[RequestKind.FORK_HEADER] : branch ? session : undefined
     // Branches offer the chat's tools and system prompt so Claude reuses the chat's prompt cache.
@@ -70,6 +71,7 @@ export class Model implements LanguageModelV3 {
             {
               sessionID,
               sourceID,
+              subagent,
               model: this.modelId,
               effort,
               maxOutputTokens: options.maxOutputTokens,
