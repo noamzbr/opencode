@@ -72,8 +72,9 @@ export const start = Effect.fn(function* (
   claude: FakeClaude.Fake,
   saved = storage(),
   settings?: Record<string, unknown>,
+  registryOptions?: ClaudeSessions.RegistryOptions,
 ) {
-  const registry = ClaudeSessions.registry()
+  const registry = ClaudeSessions.registry(registryOptions)
   yield* Effect.addFinalizer(() => registry.close())
   const io = FakeIO.make({ claude })
   const input = {
@@ -96,9 +97,13 @@ export function stream(
   prompt: LanguageModelV3Prompt,
   sessionID = "session-a",
   kind: SessionRequestKind = "primary",
+  headers?: Record<string, string>,
 ) {
   return Effect.promise(() =>
-    model.doStream({ prompt, headers: { [RequestKind.SESSION_HEADER]: sessionID, [RequestKind.HEADER]: kind } }),
+    model.doStream({
+      prompt,
+      headers: { [RequestKind.SESSION_HEADER]: sessionID, [RequestKind.HEADER]: kind, ...headers },
+    }),
   )
 }
 
@@ -120,7 +125,8 @@ export const reply = Effect.fn(function* (
   prompt: LanguageModelV3Prompt,
   sessionID = "session-a",
   kind: SessionRequestKind = "primary",
+  headers?: Record<string, string>,
 ) {
-  const result = yield* stream(model, prompt, sessionID, kind)
+  const result = yield* stream(model, prompt, sessionID, kind, headers)
   return yield* Effect.tryPromise(() => collect(result.stream))
 })

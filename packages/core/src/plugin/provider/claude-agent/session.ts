@@ -28,6 +28,7 @@ export const register = Effect.fn("ClaudeSessionHooks.register")(function* (ctx:
         if (event.kind !== "primary") return
         const session = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(Effect.orDie)
         if (session.fork) event.headers[RequestKind.FORK_HEADER] = session.fork.sessionID
+        if (session.parentID) event.headers[RequestKind.SUBAGENT_HEADER] = "1"
       }),
     { providerID: ClaudeProvider.ID },
   )
