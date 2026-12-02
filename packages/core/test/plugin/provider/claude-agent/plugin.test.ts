@@ -469,6 +469,7 @@ describe("ClaudeAgentPlugin session hooks", () => {
       yield* sessions.prompt({ sessionID: source.id, text: "Fork context", resume: false })
       yield* SessionInbox.promote((yield* Database.Service).db, yield* Bus.Service, source.id, "steer")
       const fork = yield* sessions.fork({ sessionID: source.id })
+      const child = yield* sessions.create({ parentID: source.id })
 
       const request = (sessionID: Session.ID, kind: "primary" | "title") =>
         hooks.trigger("session", "model.request", {
@@ -482,6 +483,10 @@ describe("ClaudeAgentPlugin session hooks", () => {
       expect((yield* request(fork.id, "primary")).headers).toEqual({
         [RequestKind.HEADER]: "primary",
         [RequestKind.FORK_HEADER]: source.id,
+      })
+      expect((yield* request(child.id, "primary")).headers).toEqual({
+        [RequestKind.HEADER]: "primary",
+        [RequestKind.SUBAGENT_HEADER]: "1",
       })
       expect((yield* request(fork.id, "title")).headers).toEqual({ [RequestKind.HEADER]: "title" })
     }),

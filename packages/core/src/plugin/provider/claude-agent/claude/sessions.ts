@@ -26,11 +26,25 @@ import { ToolResult } from "../tools/result.js"
 export const HANDOVER_MS = 10_000
 export const IDLE_MS = 5 * 60_000
 
+export interface RegistryOptions {
+  readonly idleMs?: number
+  readonly maxIdle?: number
+}
+
+export function optionsFromEnv(env: Record<string, string | undefined>): RegistryOptions {
+  return {
+    idleMs: parseIntOption(env.OPENCODE_CLAUDE_IDLE_MS, 1),
+    maxIdle: parseIntOption(env.OPENCODE_CLAUDE_MAX_IDLE, 0),
+  }
+}
+
 export interface Request {
   // Only primary calls have one. Side calls run in a throwaway process.
   readonly sessionID?: string
   // Native OpenCode fork lineage, or the session supplying a compaction/generate snapshot.
   readonly sourceID?: string
+  // Subagent sessions retire on experimental.idle when no background work remains.
+  readonly subagent?: boolean
   readonly model: string
   readonly effort?: Options["effort"]
   readonly maxOutputTokens?: number
@@ -61,6 +75,7 @@ interface Entry {
   process?: LiveProcess
   record?: SessionRecord.Record
   configDir?: string
+  subagent?: boolean
   idle?: Fiber.Fiber<void, never>
   active?: Fiber.Fiber<unknown, unknown>
 }
@@ -82,8 +97,12 @@ const toError = (error: unknown) => (error instanceof Error ? error : new Error(
 const attempt = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: toError })
 const attemptSync = <A>(run: () => A) => Effect.try({ try: run, catch: toError })
 
-export function registry() {
+export function registry(options?: RegistryOptions) {
+  const idleMs = options?.idleMs ?? IDLE_MS
+  const maxIdle = options?.maxIdle ?? Number.POSITIVE_INFINITY
   const entries = new Map<string, Entry>()
+  // Warm idle entries in LRU order (oldest first); active and mid-tool turns stay out of this set.
+  const idleOrder = new Set<Entry>()
   // Side calls share startup/draining with chat, but are tracked only until their request ends.
   const temporary = new Set<Entry>()
   let owners = 0
@@ -98,11 +117,13 @@ export function registry() {
   }, Effect.uninterruptible)
 
   const stop = Effect.fn("ClaudeSessions.stop")(function* (entry: Entry) {
+    idleOrder.delete(entry)
     const process = entry.process
     if (!process) return
     yield* attempt(() => process.session.stop()).pipe(
       Effect.ensuring(
         Effect.sync(() => {
+          idleOrder.delete(entry)
           process.pending.clear()
           entry.process = undefined
         }),
@@ -110,24 +131,67 @@ export function registry() {
     )
   }, Effect.uninterruptible)
 
-  const armIdle = Effect.fn("ClaudeSessions.armIdle")(function* (entry: Entry, delay: number = IDLE_MS) {
+  const stopIdle = Effect.fn("ClaudeSessions.stopIdle")(function* (entry: Entry) {
+    idleOrder.delete(entry)
     if (entry.idle) yield* Fiber.interrupt(entry.idle)
-    entry.idle = yield* Effect.sleep(delay).pipe(
-      Effect.andThen(entry.lock.withPermit(stop(entry))),
+    if (!entry.process) {
+      entry.idle = undefined
+      return
+    }
+    entry.idle = yield* entry.lock.withPermit(stop(entry)).pipe(
       Effect.catch((error) => Effect.logWarning(error)),
       Effect.forkDetach,
     )
   })
 
+  const evictIdle = Effect.fn("ClaudeSessions.evictIdle")(function* (keep?: Entry) {
+    if (!Number.isFinite(maxIdle)) return
+    for (const candidate of [...idleOrder]) {
+      if (!candidate.process || candidate.active) idleOrder.delete(candidate)
+    }
+    while (idleOrder.size > maxIdle) {
+      const victim = pickEvictionVictim(idleOrder, maxIdle === 0 ? undefined : keep)
+      if (!victim) return
+      yield* stopIdle(victim)
+    }
+  })
+
+  const armIdle = Effect.fn("ClaudeSessions.armIdle")(function* (
+    entry: Entry,
+    delay: number = idleMs,
+    evict = true,
+  ) {
+    if (delay <= 0) {
+      yield* stopIdle(entry)
+      return
+    }
+    idleOrder.delete(entry)
+    if (entry.idle) yield* Fiber.interrupt(entry.idle)
+    if (!entry.process) {
+      entry.idle = undefined
+      return
+    }
+    idleOrder.add(entry)
+    entry.idle = yield* Effect.sleep(delay).pipe(
+      Effect.andThen(entry.lock.withPermit(stop(entry))),
+      Effect.catch((error) => Effect.logWarning(error)),
+      Effect.forkDetach,
+    )
+    if (evict) yield* evictIdle(entry)
+  })
+
   const closeEntry = Effect.fn("ClaudeSessions.closeEntry")(function* (entry: Entry) {
+    idleOrder.delete(entry)
     if (entry.active) yield* Fiber.interrupt(entry.active)
     // The active turn's finalizer can install a new idle timer.
     if (entry.idle) yield* Fiber.interrupt(entry.idle)
+    idleOrder.delete(entry)
     yield* entry.lock.withPermit(stop(entry)).pipe(Effect.catch((error) => Effect.logWarning(error)))
   })
 
   const closeEntries = Effect.fn("ClaudeSessions.closeEntries")(function* () {
     for (const entry of [...entries.values(), ...temporary]) yield* closeEntry(entry)
+    idleOrder.clear()
     entries.clear()
   })
 
@@ -368,7 +432,9 @@ export function registry() {
       // A turn waiting for tool results is still busy. Subagents, permission prompts and questions can take longer
       // than IDLE_MS, so idle() starts the timer once OpenCode stops running the session.
       if (entry.process?.waiting) return
-      yield* armIdle(entry)
+      // A subagent retires on experimental.idle right after this step unless it has background work; skip evicting
+      // other warm sessions until idle() confirms it stays alive.
+      yield* armIdle(entry, idleMs, !entry.subagent)
     })
 
     const branch = Effect.fn("ClaudeSessions.branch")(function* (
@@ -483,10 +549,12 @@ export function registry() {
       const entry = entryFor(request)
       yield* entry.lock.withPermit(
         Effect.gen(function* () {
+          idleOrder.delete(entry)
           if (entry.idle) {
             yield* Fiber.interrupt(entry.idle)
             entry.idle = undefined
           }
+          if (request.subagent !== undefined) entry.subagent = request.subagent
           entry.active = yield* Effect.withFiber(Effect.succeed)
           const prepared = yield* prepare(entry, request)
           yield* turn(entry, request, prepared.start, prepared.continuation)
@@ -496,9 +564,14 @@ export function registry() {
 
     const idle = Effect.fn("ClaudeSessions.idle")(function* (sessionID: string) {
       const entry = entries.get(sessionID)
-      // Other processes already have a timer, and a running request starts one when it ends.
-      if (!entry?.process?.waiting || entry.active) return
-      yield* armIdle(entry)
+      if (!entry?.process || entry.active) return
+      // A turn parked on tool results gets its idle timer once OpenCode stops running the session.
+      if (entry.process.waiting) {
+        yield* armIdle(entry)
+        return
+      }
+      // A subagent that kept running because of background work enforces the idle cap now.
+      if (entry.subagent && idleOrder.has(entry)) yield* evictIdle(entry)
     })
 
     const retire = Effect.fn("ClaudeSessions.retire")(function* (sessionID: string) {
@@ -519,4 +592,24 @@ export function registry() {
   })
 
   return { attach, close }
+}
+
+function parseIntOption(value: string | undefined, min: number): number | undefined {
+  if (value === undefined) return undefined
+  const trimmed = value.trim()
+  if (!/^\d+$/.test(trimmed)) return undefined
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < min) return undefined
+  return parsed
+}
+
+function pickEvictionVictim(idleOrder: ReadonlySet<Entry>, keep?: Entry) {
+  const candidates = Array.from(idleOrder).filter(
+    (entry) => entry !== keep && entry.process !== undefined && entry.active === undefined,
+  )
+  return (
+    candidates.find((entry) => entry.subagent && !entry.process?.waiting) ??
+    candidates.find((entry) => !entry.process?.waiting) ??
+    candidates[0]
+  )
 }

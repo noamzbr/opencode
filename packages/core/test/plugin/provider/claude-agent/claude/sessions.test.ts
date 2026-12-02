@@ -482,4 +482,88 @@ describe("Claude sessions", () => {
       claude.check()
     }),
   )
+
+  it.effect("evicts the least recently used idle process when maxIdle is exceeded and resumes it later", () =>
+    Effect.gen(function* () {
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn(),
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn(),
+        FakeClaude.expectTurn({ index: 1 }),
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn({ recording: "text-resume" }),
+        FakeClaude.expectInterrupt(),
+        FakeClaude.expectInterrupt(),
+        FakeClaude.expectInterrupt(),
+      ])
+      const test = yield* TestSessions.start(claude, undefined, undefined, { maxIdle: 2 })
+      yield* TestSessions.reply(test.model, first, "session-a")
+      yield* TestSessions.reply(test.model, first, "session-b")
+      const idB = claude.runs[1]!.args.find((arg) => arg.startsWith("--session-id="))!.split("=")[1]
+      // Reusing session-a makes session-b the least recently used warm process.
+      yield* TestSessions.reply(test.model, TestSessions.followup(), "session-a")
+      expect(claude.runs).toHaveLength(2)
+
+      // Finishing session-c exceeds maxIdle=2 and stops session-b in the background.
+      yield* TestSessions.reply(test.model, first, "session-c")
+      yield* Effect.promise(() => claude.runs[1]!.closed)
+      expect(claude.runs).toHaveLength(3)
+
+      // Returning to session-b resumes its saved transcript on a new process and evicts session-a.
+      expect(TestSessions.text(yield* TestSessions.reply(test.model, TestSessions.followup(), "session-b"))).toBe(
+        "COPPER-OTTER",
+      )
+      yield* Effect.promise(() => claude.runs[0]!.closed)
+      expect(claude.runs).toHaveLength(4)
+      expect(claude.runs[3]!.args).toContain(`--resume=${idB}`)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("honors custom idleMs and preserves a parent while its subagent retires", () =>
+    Effect.gen(function* () {
+      expect(ClaudeSessions.optionsFromEnv({ OPENCODE_CLAUDE_IDLE_MS: "60000", OPENCODE_CLAUDE_MAX_IDLE: "2" })).toEqual({
+        idleMs: 60_000,
+        maxIdle: 2,
+      })
+      expect(ClaudeSessions.optionsFromEnv({ OPENCODE_CLAUDE_IDLE_MS: "0", OPENCODE_CLAUDE_MAX_IDLE: "-1" })).toEqual({
+        idleMs: undefined,
+        maxIdle: undefined,
+      })
+
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn(),
+        FakeClaude.expectStartup(),
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+        FakeClaude.expectTurn({ index: 1 }),
+        FakeClaude.expectInterrupt(),
+      ])
+      const test = yield* TestSessions.start(claude, undefined, undefined, { idleMs: 30_000, maxIdle: 1 })
+      // Parent goes idle first; maxIdle=1 keeps it warm.
+      yield* TestSessions.reply(test.model, first, "parent")
+      // Subagent finishes and retires on experimental.idle without evicting the parent.
+      yield* TestSessions.reply(test.model, first, "child", "primary", { [RequestKind.SUBAGENT_HEADER]: "1" })
+      yield* test.sessions.retire("child")
+      yield* Effect.promise(() => claude.runs[1]!.closed)
+
+      // Parent stays warm on its original process until the custom 30s idle timeout passes.
+      yield* TestClock.adjust(29_999)
+      expect(TestSessions.text(yield* TestSessions.reply(test.model, TestSessions.followup(), "parent"))).toBe(
+        "COPPER-OTTER",
+      )
+      expect(claude.runs).toHaveLength(2)
+
+      yield* TestClock.adjust(30_000)
+      yield* Effect.promise(() => claude.runs[0]!.closed)
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
 })
