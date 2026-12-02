@@ -17,7 +17,10 @@ export const ID = "opencode.provider.claude-agent"
 
 // Tests pass a fake ClaudeIO here. The registry lives outside setup's scope, so a reload can adopt its processes.
 // Restart tests pass their own and close it, as an exiting opencode would.
-export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry()) =>
+export const make = (
+  io: ClaudeIO.Interface,
+  registry = ClaudeSessions.registry(ClaudeSessions.optionsFromEnv(io.env())),
+) =>
   define({
     id: ID,
     effect: Effect.fn("ClaudeAgent.Plugin")(function* (ctx) {
