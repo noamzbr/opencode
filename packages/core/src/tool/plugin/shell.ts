@@ -29,7 +29,19 @@ import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
 import { Workspace } from "../../workspace.js"
-import { toolFailure } from "../runtime.js"
+
+// The cause stays in the message: the caller reads why, such as an execution context's refusal.
+// An environment failure carries its reason only in its cause.
+const shellFailure = (command: string) => (error: unknown) => {
+  if (error instanceof ToolFailure) return error
+  const reason =
+    (error instanceof Error ? error.message : "") ||
+    (error instanceof Environment.Failed && error.cause instanceof Error ? error.cause.message : "")
+  return new ToolFailure({
+    message: `Unable to execute command: ${command}${reason ? `: ${reason}` : ""}`,
+    error,
+  })
+}
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -703,7 +715,7 @@ export const Plugin = {
           "gen_ai.tool.call.id": context.id,
           ...(background ? { "opencode.shell.background": true } : {}),
         }),
-        Effect.mapError(toolFailure(`Unable to execute command: ${input.command}`)),
+        Effect.mapError(shellFailure(input.command)),
         Effect.onExit((exit) => (data === undefined || Exit.isSuccess(exit) ? Effect.void : cancel(data))),
       )
     }
@@ -733,7 +745,7 @@ export const Plugin = {
           "gen_ai.tool.call.id": context.id,
           ...(data.background ? { "opencode.shell.background": true } : {}),
         }),
-        Effect.mapError(toolFailure(`Unable to execute command: ${data.command}`)),
+        Effect.mapError(shellFailure(data.command)),
       )
 
     const settle = (
