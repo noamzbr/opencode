@@ -19,6 +19,7 @@ export interface SyntheticSession<E = never> {
     readonly text: string
     readonly description?: string
     readonly metadata?: SessionSchema.Metadata
+    readonly resume?: boolean
   }) => Effect.Effect<unknown, E>
 }
 
@@ -68,6 +69,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
   jobs: Pick<Job.Interface, "completeBackground">,
   input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
     recovery: Extract<Job.Recovery, { kind: "subagent" }>
+    readonly wake?: boolean
   },
 ) {
   if (input.status === "running") return
@@ -85,11 +87,13 @@ export const deliver = Effect.fnUntraced(function* <E>(
     ...(input.notificationID ? { id: input.notificationID } : {}),
     sessionID: recovery.parentSessionID,
     description: recovery.description,
+    ...(input.wake === false ? { resume: false } : {}),
     text: BackgroundResult.render(
       `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
       formatted,
     ),
     metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
   })
-  if (input.notificationID) yield* jobs.completeBackground(input.notificationID, recovery.parentSessionID)
+  if (input.notificationID)
+    yield* jobs.completeBackground(input.notificationID, input.wake === false ? undefined : recovery.parentSessionID)
 })

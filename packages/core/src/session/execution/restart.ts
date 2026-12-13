@@ -34,6 +34,7 @@ import { SessionExecution } from "../execution.js"
 import { SessionHistory } from "../history.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
+import { BlockTree } from "../block-tree.js"
 import { SessionStore } from "../store.js"
 import { SessionInboxTable, SessionPartTable } from "../sql.js"
 import { ShellResult } from "../../shell/result.js"
@@ -62,7 +63,7 @@ export interface Options {
 
 const DEFAULT_MAX_ATTEMPTS = 10
 
-type Notices = Pick<Session.Interface, "synthetic">
+type Notices = Pick<Session.Interface, "synthetic" | "get">
 
 /** The data an execute call saves: the run its snapshot and remote work are keyed by. */
 const CodeModeRunData = Schema.Struct({ runID: Schema.String })
@@ -125,9 +126,10 @@ export const layer = (options?: Options) =>
       const scope = yield* Effect.scope
       const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
 
+      // Only the Script.it bridge starts work in a block tree, so recovery never wakes one of its Sessions.
       const wake = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         const owner = yield* store.get(sessionID)
-        if (owner && !owner.revert) yield* execution.wake(sessionID)
+        if (owner && !owner.revert && !BlockTree.is(owner.metadata)) yield* execution.wake(sessionID)
       })
 
       // The boot-only Code Mode cleanup depends on data and retained shells that only full_codemode writes.
@@ -941,10 +943,13 @@ export const layer = (options?: Options) =>
         recovery: Extract<Job.Recovery, { kind: "subagent" }>,
         result: Pick<Job.Background, "status" | "output" | "error">,
       ) {
+        const quiet =
+          result.status === "cancelled" || BlockTree.is((yield* store.get(recovery.parentSessionID))?.metadata)
         yield* SubagentCompletion.deliver(notices, jobs, {
           ...result,
           recovery,
           notificationID,
+          wake: !quiet,
         }).pipe(
           // A deleted parent owes nothing to the report; clear its row.
           Effect.catchTag("Session.NotFoundError", () => jobs.completeBackground(notificationID)),
@@ -1123,6 +1128,7 @@ export const layer = (options?: Options) =>
           // Hold notice wakes until every suspended session has counted its attempt, so a woken
           // child cannot settle mid-sweep and wake its parent past that budget.
           const notices: Notices = {
+            get: sessions.get,
             synthetic: (input) =>
               sessions.synthetic({ ...input, resume: false }).pipe(
                 Effect.tap(() => {

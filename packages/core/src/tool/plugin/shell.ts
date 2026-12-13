@@ -21,6 +21,7 @@ import { Permission } from "../../permission.js"
 import { RipgrepBinary } from "../../ripgrep/binary.js"
 import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
+import { BlockTree } from "../../session/block-tree.js"
 import { SessionMessage } from "../../session/message.js"
 import { SessionSchema } from "../../session/schema.js"
 import { Shell } from "../../shell.js"
@@ -189,12 +190,13 @@ const backgroundResult = (info: ShellSchema.Info, now: number, timeout?: number)
 
 // Tells the session how a background command ended, once its job settles.
 const notify = Effect.fnUntraced(function* (
-  sessions: Pick<Session.Interface, "synthetic">,
+  sessions: Pick<Session.Interface, "synthetic" | "get">,
   jobs: Job.Interface,
+  shell: Pick<Shell.Interface, "get">,
   input: {
     readonly sessionID: SessionSchema.ID
     readonly id: string
-    readonly shellID: string
+    readonly shellID: ShellSchema.ID
     readonly command: string
     readonly settled: Deferred.Deferred<Output>
     readonly worker?: boolean
@@ -216,13 +218,19 @@ const notify = Effect.fnUntraced(function* (
   }
   const output = info.status === "completed" ? yield* Deferred.await(input.settled) : undefined
   const text = output ? (info.output ?? "") : info.status === "error" ? (info.error ?? "Command failed") : "Cancelled"
+  // A worker's command, a command the user stopped, and every command of a Script.it block tree are recorded for the
+  // next step without waking the session: a stop must not restart the work it ended, and only the bridge starts a
+  // block tree's work.
+  const killed = Option.exists(yield* shell.get(input.shellID).pipe(Effect.option), (info) => info.status === "killed")
+  const owner = yield* sessions.get(input.sessionID).pipe(Effect.option)
+  const quiet = input.worker || killed || Option.exists(owner, (session) => BlockTree.is(session.metadata))
   // A session deleted while its command ran has no one left to tell.
   yield* sessions
     .synthetic({
       ...(info.notificationID ? { id: info.notificationID } : {}),
       sessionID: input.sessionID,
       description: input.command,
-      ...(input.worker ? { resume: false } : {}),
+      ...(quiet ? { resume: false } : {}),
       ...ShellResult.notification({
         jobID: input.id,
         shellID: input.shellID,
@@ -324,14 +332,14 @@ export const backgroundToolResult = (info: ShellSchema.Info) => {
 export const reattach = Effect.fnUntraced(function* (input: {
   readonly shell: Shell.Interface
   readonly jobs: Job.Interface
-  readonly sessions: Pick<Session.Interface, "synthetic">
+  readonly sessions: Pick<Session.Interface, "synthetic" | "get">
   readonly sessionID: SessionSchema.ID
   readonly info: ShellSchema.Info
   // The job's existing durable row, if the previous server had backgrounded it.
   readonly notificationID?: SessionMessage.ID
 }) {
   const { job, settled } = yield* startJob(input.jobs, input.shell, { ...input, background: true })
-  const notifying = notify(input.sessions, input.jobs, {
+  const notifying = notify(input.sessions, input.jobs, input.shell, {
     release: input.shell.release(input.info.id).pipe(Effect.ignore),
     sessionID: input.sessionID,
     id: job.id,
@@ -438,7 +446,7 @@ export const Plugin = {
       settled: Deferred.Deferred<Output>,
     ) =>
       shell.watch(
-        notify(sessions, jobs, {
+        notify(sessions, jobs, shell, {
           release: shell.release(shellID).pipe(Effect.ignore),
           sessionID,
           id,
