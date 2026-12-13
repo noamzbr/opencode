@@ -5,6 +5,7 @@ import { CodeModeAgents } from "../../codemode/agents.js"
 import { Effect, Result } from "effect"
 import type { Job } from "../../job.js"
 import { SessionBackground } from "../background.js"
+import { BlockTree } from "../block-tree.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionMessage } from "../message.js"
 import type { SessionSchema } from "../schema.js"
@@ -89,14 +90,18 @@ export const make = (deps: Deps) => {
 
   const deliverReport = Effect.fnUntraced(function* (report: Job.SubagentOutboxReport) {
     const parentID = report.recovery.parentSessionID
+    const initialParent = yield* deps.store.get(parentID)
     if (
-      !(yield* deps.store.get(parentID)) ||
+      !initialParent ||
       CodeModeAgents.isStopping(report.recovery.childSessionID) ||
       (yield* hasInactiveWorkerAncestor(parentID))
     ) {
       yield* deps.jobs.completeBackground(report.notificationID)
       return
     }
+    // A cancelled child's report is recorded for its parent's next step without waking it: a stop must not restart
+    // the parent it ended. Only the Script.it bridge starts work in a block tree, so a report there waits too.
+    const quiet = report.status === "cancelled" || BlockTree.is(initialParent.metadata)
     const delivered = yield* SubagentCompletion.deliver(
       {
         synthetic: (notice) =>
@@ -115,7 +120,7 @@ export const make = (deps: Deps) => {
           }),
       },
       deps.jobs,
-      report,
+      { ...report, wake: !quiet },
     ).pipe(
       Effect.as(true),
       // Retain the outbox row: the conflict proves the notification ID is already
@@ -144,7 +149,7 @@ export const make = (deps: Deps) => {
     )
     if (!delivered) return
     const parent = yield* deps.store.get(parentID)
-    if (parent && !parent.revert && !(yield* hasInactiveWorkerAncestor(parentID))) yield* deps.wake(parentID)
+    if (parent && !parent.revert && !quiet && !(yield* hasInactiveWorkerAncestor(parentID))) yield* deps.wake(parentID)
   })
 
   const prepare = Effect.fnUntraced(function* (
