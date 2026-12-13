@@ -119,7 +119,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
           SessionMessage.ModelSelected.make({
             id: SessionMessage.ID.fromEvent(event.id),
             type: "model-switched",
-            metadata: event.metadata,
+            metadata: event.data.metadata ?? event.metadata,
             model: event.data.model,
             previous,
             time: { created },
