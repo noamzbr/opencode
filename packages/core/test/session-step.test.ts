@@ -38,11 +38,16 @@ const it = testEffect(
 )
 
 for (const fixture of [
-  { finish: "stop", lastStep: false },
-  { finish: "content-filter", lastStep: false },
-  { finish: "stop", lastStep: true },
+  { finish: "stop", lastStep: false, endTurn: false },
+  { finish: "content-filter", lastStep: false, endTurn: false },
+  { finish: "stop", lastStep: true, endTurn: false },
+  { finish: "stop", lastStep: false, endTurn: true },
+  { finish: "length", lastStep: false, endTurn: true },
 ] as const) {
-  it.effect(`settles ${fixture.finish} on ${fixture.lastStep ? "last" : "regular"} step`, () =>
+  // A settled end-turn tool ends the turn, so an output limit after it settles instead of continuing the model.
+  const settles = fixture.finish === "stop" || (fixture.finish === "length" && fixture.endTurn)
+  const name = `settles ${fixture.finish} on ${fixture.lastStep ? "last" : "regular"} step${fixture.endTurn ? " with an end-turn tool result" : ""}`
+  it.effect(name, () =>
     Effect.gen(function* () {
       const db = (yield* Database.Service).db
       const llm = yield* TestLLM.Test
@@ -120,7 +125,10 @@ for (const fixture of [
             executeTool: () =>
               Effect.sync(() => {
                 executions++
-                return { content: [{ type: "text", text: "Completed tool" }] }
+                return {
+                  content: [{ type: "text", text: "Completed tool" }],
+                  ...(fixture.endTurn ? { metadata: { endTurn: true } } : {}),
+                }
               }),
           },
           lastStep: fixture.lastStep,
@@ -131,10 +139,12 @@ for (const fixture of [
           recoverSignature: Effect.succeed(false),
         })
         .pipe(Effect.exit)
-      expect(Exit.isSuccess(result)).toBe(fixture.finish === "stop")
+      expect(Exit.isSuccess(result)).toBe(settles)
       expect(executions).toBe(fixture.lastStep ? 0 : 1)
       if (Exit.isSuccess(result))
-        expect(result.value).toEqual(SessionStep.Outcome.Completed({ needsContinuation: !fixture.lastStep }))
+        expect(result.value).toEqual(
+          SessionStep.Outcome.Completed({ needsContinuation: !fixture.lastStep && !fixture.endTurn }),
+        )
       expect(yield* llm.requests()).toHaveLength(1)
       expect(captures).toBe(2)
       const [message] = yield* SessionHistory.withParts(
@@ -155,7 +165,7 @@ for (const fixture of [
         .orderBy(asc(EventTable.seq))
         .all()
       const types = events.map((event) => event.type)
-      const terminal = fixture.finish === "stop" ? "session.step.ended.1" : "session.step.failed.1"
+      const terminal = settles ? "session.step.ended.1" : "session.step.failed.1"
       expect(types.filter((type) => type === "session.step.streamed.1")).toHaveLength(1)
       expect(types.filter((type) => type === terminal)).toHaveLength(1)
       expect(types.indexOf("session.step.streamed.1")).toBeLessThan(types.indexOf(terminal))
