@@ -77,6 +77,8 @@ export type ToolCall = typeof ToolCall.Type
 
 type CreateInput = Shell.CreateInput & {
   shell?: string
+  // Caller-supplied process environment, merged over the base environment.
+  env?: Record<string, string>
   toolCall?: ToolCall
   // A call waits on the command; a restart moves it to the background and drops its timeout deadline.
   waited?: boolean
@@ -964,16 +966,23 @@ const layer = () =>
         const sessionID = input.metadata?.sessionID
         const workingDirectory = yield* currentWorkingDirectory
         const target = input.environment ?? workingDirectory.environment
+        const sessionEnv = Schema.is(SessionSchema.ID)(sessionID) ? yield* environments.get(sessionID) : undefined
+        // A command on this machine takes its session's variables. The server's own process takes this server's
+        // variables when its session has none. A command anywhere else takes neither, keeps its cwd as given and is
+        // spawned through its environment.
         const baseEnv = target.local
-          ? ((Schema.is(SessionSchema.ID)(sessionID) ? yield* environments.get(sessionID) : undefined) ?? process.env)
-          : undefined
+          ? (sessionEnv ?? process.env)
+          : target.id === Environment.localID
+            ? sessionEnv
+            : undefined
         const cwdBase = workingDirectory.environment.id === target.id ? workingDirectory.absolute : location.directory
         const invocation: ShellCreateBefore = {
           command: input.command,
           cwd: input.cwd ?? cwdBase,
           timeout: input.timeout ?? 0,
           shell: target.shell ?? input.shell ?? (yield* shell.resolve({ priority: "config" })),
-          env: { ...baseEnv, TERM: "xterm-256color", OPENCODE_TERMINAL: "1" },
+          env: { ...baseEnv, ...input.env, TERM: "xterm-256color", OPENCODE_TERMINAL: "1" },
+          metadata: input.metadata ?? {},
         }
         yield* hooks.trigger("shell", "create.before", invocation)
         if (before) yield* before(invocation)
@@ -981,15 +990,16 @@ const layer = () =>
 
         const id = Shell.ID.ascending()
         const args = ShellSelect.args(invocation.shell, invocation.command)
-        const storagePath = target.local
+        const localStorage = target.local || target.id === Environment.localID
+        const storagePath = localStorage
           ? path.join(outputDir, `${id}.out`)
           : yield* ShellCapture.remoteStoragePath(target, invocation.cwd, location.project.id, id)
-        // Created per command on local hosts: the directory can be removed while the Location stays open.
-        if (target.local) {
+        // Created per command on this machine: the directory can be removed while the Location stays open.
+        if (localStorage) {
           yield* fs
             .ensureDir(outputDir)
             .pipe(Effect.mapError((cause) => new AppProcess.AppProcessError({ command: invocation.command, cause })))
-          if (process.platform !== "win32") yield* fs.chmod(outputDir, 0o700).pipe(Effect.ignore)
+          if (target.local && process.platform !== "win32") yield* fs.chmod(outputDir, 0o700).pipe(Effect.ignore)
         }
 
         // Prefix output paths outside the Location's or session's current environment so `read` resolves them on the
@@ -1159,7 +1169,7 @@ const spawnProcess = (
   const asProcessError = (cause: unknown) => new AppProcess.AppProcessError({ command: input.info.command, cause })
   return manageCommandProcess(runFork, input.info.time.started, (hasExited) =>
     Effect.gen(function* () {
-      if (input.target.local) {
+      if (input.target.local || input.target.id === Environment.localID) {
         const handle = yield* input.target.spawner
           .spawn(
             ChildProcess.make(input.info.shell, input.args, {
@@ -1174,7 +1184,7 @@ const spawnProcess = (
           )
           .pipe(Effect.mapError(asProcessError))
 
-        const capture = yield* ShellCapture.createLocalCapture(input.outputPath)
+        const capture = yield* ShellCapture.createLocalCapture(input.outputPath, input.target.local ? 0o600 : 0o644)
         const outputDone = Latch.makeUnsafe()
         const pumpFiber = yield* handle.all.pipe(
           Stream.runForEach((chunk: Uint8Array) => capture.write(chunk)),

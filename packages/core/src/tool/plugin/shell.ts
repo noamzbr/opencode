@@ -551,6 +551,7 @@ export const Plugin = {
                 // The call in the transcript that started the command, so clients can tell whose it is.
                 metadata: {
                   sessionID: context.sessionID,
+                  messageID: context.messageID,
                   callID: (yield* CodeModeTool.Parent) ?? context.id,
                   ...(background ? { background: true } : {}),
                 },

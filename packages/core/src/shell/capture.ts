@@ -217,7 +217,7 @@ const closeStream = (stream: WriteStream) =>
   )
 
 /** Captures a locally spawned command's output straight to host disk, with its own byte and line counts. */
-export const createLocalCapture = Effect.fnUntraced(function* (storagePath: string) {
+export const createLocalCapture = Effect.fnUntraced(function* (storagePath: string, mode = 0o600) {
   let size = 0
   let newlines = 0
   let outputError: string | undefined
@@ -227,7 +227,7 @@ export const createLocalCapture = Effect.fnUntraced(function* (storagePath: stri
   }
   const stream = yield* Effect.acquireRelease(
     Effect.sync(() => {
-      const next = createWriteStream(storagePath, { mode: 0o600 })
+      const next = createWriteStream(storagePath, { mode })
       next.on("error", (cause) => {
         outputError ??= cause.message
       })
