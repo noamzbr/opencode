@@ -21,9 +21,12 @@ export const make = (io: ClaudeIO.Interface, registry = ClaudeSessions.registry(
   define({
     id: ID,
     effect: Effect.fn("ClaudeAgent.Plugin")(function* (ctx) {
-      // Claude Agent runs the local `claude` binary, so skip it where opencode cannot start local processes.
+      // Claude Agent runs the local `claude` binary in the Location's directory, so skip it where that directory is not
+      // on this machine or where that environment has no execution plane.
       const environment = yield* Effect.serviceOption(Environment.Service)
-      const remote = Option.isSome(environment) && !environment.value.local
+      const remote =
+        Option.isSome(environment) &&
+        (environment.value.id !== Environment.localID || !environment.value.available)
       if (remote) return
 
       const status = yield* ClaudeStatus.make(
