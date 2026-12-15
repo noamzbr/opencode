@@ -598,11 +598,19 @@ export const layer = Layer.effect(
       // Only an identity the provider names explicitly is used; one it doesn't define fails rather than falling back.
       const named = provider?.experimental?.identity
       const token = named === undefined ? undefined : yield* authorized(identities.token(named))
-      const connection =
-        token === undefined
-          ? yield* integrations.connection.active(provider?.integrationID ?? Integration.ID.make(selected.providerID))
-          : undefined
-      const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
+      const integrationID = provider?.integrationID ?? Integration.ID.make(selected.providerID)
+      const connection = token === undefined ? yield* integrations.connection.active(integrationID) : undefined
+      const resolved = connection ? yield* integrations.connection.resolve(connection) : undefined
+      // Ignore saved OAuth credentials when the active integration no longer offers that method
+      // (for example, when its provider plugin is disabled), so configured provider auth applies instead.
+      const activeOAuth =
+        resolved?.type !== "oauth" ||
+        (connection?.type === "credential" && connection.experimental?.identity !== undefined) ||
+        ((yield* integrations.get(integrationID))?.methods.some(
+          (method) => method.type === "oauth" && method.id === resolved.methodID,
+        ) ??
+          false)
+      const credential = activeOAuth ? resolved : undefined
       const selectedVariant = yield* withVariant(selected, variant)
       const headers = yield* authorized(identities.headers(selectedVariant.headers))
       const settings = Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings))
@@ -627,7 +635,7 @@ export const layer = Layer.effect(
       return {
         provider,
         credential,
-        credentialID: connection?.type === "credential" ? connection.id : undefined,
+        credentialID: credential && connection?.type === "credential" ? connection.id : undefined,
         runtimeInfo,
       }
     })
