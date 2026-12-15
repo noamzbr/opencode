@@ -245,6 +245,7 @@ The retained product behavior is:
 - A user shell's request-only environment and its hook identity, bounded saved output excerpts, the session environment reaching commands whose Location is on this machine, and harness-owned shell capture files (`localStorage = target.local || target.id === Environment.localID`) with `0o755`/`0o644` permissions for non-host-local `Environment.localID` targets so jailed workloads can read spilled output.
 - A settled local tool result with `metadata.endTurn` ends the turn without another model call.
 - Model-switch metadata persisted on `session.model.selected`, Gemini argument-name repair, and a shell start failure that names its cause.
+- `ModelResolver` ignores a saved OAuth credential whose `methodID` is not offered by the active integration (for example, when its provider plugin is disabled), so configured provider auth applies without deleting the stored credential.
 - Claude Agent runs where the Location's paths are this machine's and the execution plane is available, supports configurable idle shutdown (`OPENCODE_CLAUDE_IDLE_MS`) and a process-global LRU warm-idle cap (`OPENCODE_CLAUDE_MAX_IDLE`), and its failures that name a cause (`not_installed`, `too_old`, `not_logged_in`, `rate_limited`, `upstream_error`) are `AIError`s (`AIError.QuotaExceeded` for `rate_limited`) carrying `{ "claude_agent": … }` in `response.body`.
 
 Preserve upstream's SQL-backed Jobs, background-only subagents and their outbox reports, first-terminal-wins shell capture settlement, and UTF-8 output paging when updating these patches.

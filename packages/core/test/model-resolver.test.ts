@@ -2314,6 +2314,96 @@ describe("ModelResolver", () => {
     }),
   )
 
+  it.effect("ignores saved OAuth credentials whose method is not registered and falls back to configured apiKey", () =>
+    Effect.gen(function* () {
+      const openai = Provider.ID.openai
+      const integrationID = Integration.ID.make("openai")
+      const methodID = Integration.MethodID.make("chatgpt-token-sharing")
+      const selected = model("@opencode/ai/providers/openai", {
+        providerID: openai,
+        modelID: "gpt-6.3-astra",
+        settings: { baseURL: "http://127.0.0.1:9000/llm/openai/v1", apiKey: "orchestration-secret" },
+      })
+      const provider = Provider.Info.make({
+        ...Provider.Info.empty(openai),
+        activation: "enabled",
+        settings: { baseURL: "http://127.0.0.1:9000/llm/openai/v1", apiKey: "orchestration-secret" },
+      })
+      const oauth = Credential.OAuth.make({
+        type: "oauth",
+        methodID,
+        access: "dormant-chatgpt-token",
+        refresh: "refresh",
+        expires: Date.now() + 60_000,
+      })
+      const credentialID = Credential.ID.make("cred_dormant")
+      let offerOAuth = false
+      const unused = () => Effect.die("unused")
+      const layer = ModelResolver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(Provider.Service, {
+              get: (id) => Effect.succeed(id === openai ? provider : undefined),
+            }),
+            Layer.mock(Model.Service, {
+              get: () => Effect.succeed(selected),
+            }),
+            Layer.mock(Integration.Service, {
+              revision: () => 0,
+              get: (id) =>
+                Effect.succeed(
+                  id === integrationID
+                    ? Integration.Info.make({
+                        id,
+                        name: "OpenAI",
+                        methods: offerOAuth
+                          ? [{ id: methodID, type: "oauth", label: "ChatGPT" }]
+                          : [{ type: "key", label: "API key" }],
+                        connections: [],
+                      })
+                    : undefined,
+                ),
+              connection: {
+                active: (id) =>
+                  Effect.succeed(
+                    id === integrationID
+                      ? { type: "credential" as const, id: credentialID, label: "OpenAI", method: "oauth" as const }
+                      : undefined,
+                  ),
+                resolve: () => Effect.succeed(oauth),
+                key: unused,
+                external: unused,
+                activate: unused,
+                remove: unused,
+                status: unused,
+              },
+              oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
+              command: { connect: unused, status: unused, cancel: unused },
+            }),
+            Layer.mock(Identity.Service, {
+              token: unused,
+              headers: (headers) => Effect.succeed(headers),
+            }),
+            Layer.mock(Npm.Service, {}),
+            Layer.mock(AISDK.Service, { hook: { sdk: unused, language: unused }, model: unused }),
+          ),
+        ),
+      )
+
+      yield* Effect.gen(function* () {
+        const resolver = yield* ModelResolver.Service
+        const fallback = yield* resolver.resolveModel(selected)
+        expect(fallback.credentialID).toBeUndefined()
+        expect((yield* sent(fallback.model)).headers.authorization).toBe("Bearer orchestration-secret")
+
+        offerOAuth = true
+        const restored = yield* resolver.resolveModel(selected)
+        expect(restored.credentialID).toBe(credentialID)
+        expect((yield* sent(restored.model)).headers.authorization).toBe("Bearer dormant-chatgpt-token")
+      }).pipe(Effect.provide(layer))
+    }),
+  )
+
   it.effect("reports whether a catalog model declares a provider package", () =>
     Effect.sync(() => {
       expect(ModelResolver.hasPackage(model(Provider.aisdk("@ai-sdk/openai")))).toBe(true)
