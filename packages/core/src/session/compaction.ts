@@ -58,6 +58,7 @@ import { SessionRunnerRetry } from "./runner/retry.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
 import type { SessionSchema } from "./schema.js"
+import { SessionTable } from "./sql.js"
 import { SessionStore } from "./store.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
@@ -385,10 +386,23 @@ export const layer = Layer.effect(
         usage: entry.usage,
       } as KV.Value
       yield* db
-        .insert(KVTable)
-        .values({ key: idleKVKey(sessionID), value, time_created: now, time_updated: now })
-        .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: now } })
-        .run()
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              const exists = yield* db
+                .select({ id: SessionTable.id })
+                .from(SessionTable)
+                .where(eq(SessionTable.id, sessionID))
+                .get()
+              if (!exists) return
+              yield* db
+                .insert(KVTable)
+                .values({ key: idleKVKey(sessionID), value, time_created: now, time_updated: now })
+                .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: now } })
+                .run()
+            }),
+          { behavior: "immediate" },
+        )
         .pipe(Effect.orDie)
     })
 

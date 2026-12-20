@@ -1543,6 +1543,26 @@ idleTests.effect("idle compaction prepares trigger sessions immediately, tracks 
       .pipe(Effect.orDie)
     expect(remaining).toBeUndefined()
 
+    // An in-flight summary that completes after the session row was deleted must not recreate KV data.
+    const { prepare: prepareRace, context: raceContext } = yield* idleFixture(200_000, 0)
+    const raceGate = yield* Deferred.make<void>()
+    beforeResponse = Deferred.await(raceGate)
+    yield* prepareRace({
+      ...raceContext,
+      session: { ...raceContext.session, metadata: { scriptit: { kind: "auto" } } },
+    })
+    yield* db.delete(SessionTable).where(eq(SessionTable.id, raceContext.session.id)).run().pipe(Effect.orDie)
+    yield* Deferred.succeed(raceGate, undefined)
+    yield* TestClock.adjust("1 second")
+    const recreated = yield* db
+      .select()
+      .from(KVTable)
+      .where(eq(KVTable.key, SessionCompaction.idleKVKey(raceContext.session.id)))
+      .get()
+      .pipe(Effect.orDie)
+    expect(recreated).toBeUndefined()
+    beforeResponse = Effect.void
+
     // Block and run sessions are skipped even with 1h TTL.
     for (const kind of ["block", "run"] as const) {
       const { prepare: prepareOther, context: other } = yield* idleFixture(200_000, 0)
