@@ -31,8 +31,10 @@ import { AbsolutePath, RelativePath } from "../schema.js"
 import type { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
 import { CodeModeRepl } from "../codemode/repl.js"
+import { KVTable } from "../kv/sql.js"
 import { ProjectTable } from "../project/sql.js"
 import { AutomationTable } from "../automation/sql.js"
+import { idleKVKey } from "./compaction.js"
 
 type DatabaseService = Database.Interface["db"]
 type MessageEvent = Exclude<
@@ -1051,6 +1053,7 @@ function projectSession(
       return Effect.gen(function* () {
         yield* SessionBlob.releaseSession(db, event.data.sessionID)
         yield* repl.releaseSession(db, event.data.sessionID)
+        yield* db.delete(KVTable).where(eq(KVTable.key, idleKVKey(event.data.sessionID))).run().pipe(Effect.orDie)
         yield* db.delete(SessionTable).where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie)
       })
     case SessionEvent.AgentSelected.type:

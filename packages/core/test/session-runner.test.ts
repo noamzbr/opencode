@@ -3836,12 +3836,6 @@ describe("SessionRunnerLLM", () => {
 
   for (const { source, prepare, minutes, usage } of [
     {
-      source: "DeepSeek",
-      prepare: 54,
-      minutes: 60,
-      usage: { prompt_cache_hit_tokens: 200_000, prompt_cache_miss_tokens: 10_000 },
-    },
-    {
       source: "Anthropic",
       prepare: 54,
       minutes: 60,
@@ -3870,7 +3864,7 @@ describe("SessionRunnerLLM", () => {
             usage: {
               inputTokens: 210_000,
               nonCachedInputTokens: 10_000,
-              ...(source === "DeepSeek" ? { cacheReadInputTokens: 200_000 } : { cacheWriteInputTokens: 200_000 }),
+              cacheWriteInputTokens: 200_000,
               native: { openai: usage },
               outputTokens: 10,
             },

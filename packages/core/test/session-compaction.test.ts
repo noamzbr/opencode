@@ -12,6 +12,7 @@ import { EventTable } from "@opencode/core/event/sql"
 import { Instructions } from "@opencode/core/instructions/index"
 import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
+import { KVTable } from "@opencode/core/kv/sql"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionCompactionBackground } from "@opencode/core/session/compaction-background"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
@@ -42,7 +43,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Money } from "@opencode/schema/money"
 import { Skill } from "@opencode/schema/skill"
 import { Shell } from "@opencode/schema/shell"
-import { DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream, Tracer } from "effect"
+import { Context, DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream, Tracer } from "effect"
 import { TestClock } from "effect/testing"
 import { asc, eq, inArray, sql } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
@@ -612,7 +613,7 @@ const compactManually = (
   })
 
 /** Stores messages as the session's history so far, ahead of anything published next. */
-const storeMessages = (sessionID: Session.ID, messages: readonly SessionMessage.Info[]) =>
+const storeMessages = (sessionID: Session.ID, messages: readonly SessionMessage.Info[], startSeq = 1) =>
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
     yield* db
@@ -620,12 +621,19 @@ const storeMessages = (sessionID: Session.ID, messages: readonly SessionMessage.
       .values(
         messages.map((message, index) => {
           const { id, type, ...data } = Schema.encodeSync(SessionMessage.Info)(message)
-          return { id: SessionMessage.ID.make(id), session_id: sessionID, type, seq: index + 1, time_created: 0, data }
+          return {
+            id: SessionMessage.ID.make(id),
+            session_id: sessionID,
+            type,
+            seq: startSeq + index,
+            time_created: 0,
+            data,
+          }
         }),
       )
       .run()
       .pipe(Effect.orDie)
-    yield* Bus.reserveSequence(db, sessionID, messages.length)
+    yield* Bus.reserveSequence(db, sessionID, startSeq - 1 + messages.length)
   })
 
 /** The recent text a manual compaction keeps when the latest exchange is one tool call with this output. */
@@ -1417,14 +1425,131 @@ idleTests.effect("idle compaction writes at 54 minutes and uses the summary only
   }),
 )
 
-idleTests.effect("idle compaction times an unknown lifetime from inactivity, not the start of a long request", () =>
+idleTests.effect("idle compaction skips unknown lifetimes when neither provider nor model reports a cache TTL", () =>
   Effect.gen(function* () {
     const { prepare, context } = yield* idleFixture()
     yield* prepare({ ...context, model: { ...context.model, cache: undefined } })
-    yield* TestClock.adjust("53 minutes")
+    yield* TestClock.adjust("65 minutes")
+    expect(requests).toHaveLength(0)
+  }),
+)
+
+idleTests.effect("idle compaction caps delay via env, persists across eviction in KV, reuses on warm return, and swaps in cold", () =>
+  Effect.gen(function* () {
+    const previous = process.env.OPENCODE_IDLE_COMPACTION_MAX_DELAY_MS
+    process.env.OPENCODE_IDLE_COMPACTION_MAX_DELAY_MS = String(25 * 60_000)
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (previous === undefined) delete process.env.OPENCODE_IDLE_COMPACTION_MAX_DELAY_MS
+        else process.env.OPENCODE_IDLE_COMPACTION_MAX_DELAY_MS = previous
+      }),
+    )
+    const { prepare, context } = yield* idleFixture(200_000, 0)
+    const database = yield* Database.Service
+    const db = database.db
+    const store = yield* SessionStore.Service
+    yield* prepare()
+    yield* TestClock.adjust("24 minutes")
     expect(requests).toHaveLength(0)
     yield* TestClock.adjust("1 minute")
     expect(requests).toHaveLength(1)
+    const stored = yield* db
+      .select()
+      .from(KVTable)
+      .where(eq(KVTable.key, SessionCompaction.idleKVKey(context.session.id)))
+      .get()
+      .pipe(Effect.orDie)
+    expect(stored).toBeDefined()
+
+    // Simulate Location eviction / process restart by building a fresh SessionCompaction instance against the same DB.
+    const freshLayer = AppNodeBuilder.build(LayerNode.group([SessionCompaction.node]), [
+      Database.node.replace(Layer.succeed(Database.Service, database)),
+      Bus.node.replace(Bus.configured({ persist: true })),
+      aiClient.replace(client),
+      Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+    ]).pipe(Layer.provide(Layer.succeed(Flag.Overrides, "idle_compaction")))
+    const fresh = Context.get(yield* Layer.build(freshLayer), SessionCompaction.Service)
+    // Return warm at min 40 (< 60m): keeps hot context untouched and hydrates the persisted summary.
+    yield* TestClock.adjust("15 minutes")
+    expect(yield* fresh.resume(context.session.id, Effect.succeed(context))).toBeFalse()
+    expect(requests).toHaveLength(1)
+
+    // Follow-up turn at min 40 reuses the hydrated summary with zero extra LLM calls and advances expires to min 100.
+    const followUpUser = textUser("Quick follow-up")
+    const followUpAnswer = measured("Follow-up answer", 205_000, 40 * 60_000)
+    const updatedMessages = [...context.messages, followUpUser, followUpAnswer]
+    yield* storeMessages(context.session.id, [followUpUser, followUpAnswer], context.messages.length + 1)
+    const updatedContext = { ...context, messages: updatedMessages }
+    yield* fresh.precompute(Effect.succeed(updatedContext), { idle: { started: 40 * 60_000, ttl: "1h" } })
+    yield* TestClock.adjust("25 minutes")
+    expect(requests).toHaveLength(1)
+
+    // Return cold at min 101 (>= 100m): swaps in persisted summary + verbatim tail in 0ms and clears KV.
+    yield* TestClock.adjust("36 minutes")
+    expect(yield* fresh.resume(context.session.id, Effect.succeed(updatedContext))).toBeTrue()
+    expect(requests).toHaveLength(1)
+    expect(yield* store.context(context.session.id)).toMatchObject([
+      {
+        type: "compaction",
+        summary: "## Objective\n- manual summary",
+      },
+    ])
+    const after = yield* db
+      .select()
+      .from(KVTable)
+      .where(eq(KVTable.key, SessionCompaction.idleKVKey(context.session.id)))
+      .get()
+      .pipe(Effect.orDie)
+    expect(after).toBeUndefined()
+  }),
+)
+
+idleTests.effect("idle compaction prepares trigger sessions immediately, tracks in-flight work, and skips block/run sessions", () =>
+  Effect.gen(function* () {
+    const { prepare, context } = yield* idleFixture(200_000, 0)
+    const gate = yield* Deferred.make<void>()
+    beforeResponse = Deferred.await(gate)
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        beforeResponse = Effect.void
+      }),
+    )
+
+    // Trigger session (kind: "auto") prepares immediately (delay = 0) and is reported as active while running.
+    const triggerContext: SessionContext.Loaded = {
+      ...context,
+      session: { ...context.session, metadata: { scriptit: { kind: "auto" } } },
+    }
+    yield* prepare(triggerContext)
+    expect(
+      SessionCompaction.activeBackgroundCompactions().some((item) => item.sessionID === context.session.id),
+    ).toBeTrue()
+    yield* Deferred.succeed(gate, undefined)
+    yield* TestClock.adjust("1 second")
+    expect(requests).toHaveLength(1)
+    expect(
+      SessionCompaction.activeBackgroundCompactions().some((item) => item.sessionID === context.session.id),
+    ).toBeFalse()
+
+    // Deleting the session clears the persisted KV row.
+    const bus = yield* Bus.Service
+    const db = (yield* Database.Service).db
+    yield* bus.publish(SessionEvent.Deleted, { sessionID: context.session.id })
+    const remaining = yield* db
+      .select()
+      .from(KVTable)
+      .where(eq(KVTable.key, SessionCompaction.idleKVKey(context.session.id)))
+      .get()
+      .pipe(Effect.orDie)
+    expect(remaining).toBeUndefined()
+
+    // Block and run sessions are skipped even with 1h TTL.
+    for (const kind of ["block", "run"] as const) {
+      const { prepare: prepareOther, context: other } = yield* idleFixture(200_000, 0)
+      yield* prepareOther({ ...other, session: { ...other.session, metadata: { scriptit: { kind } } } })
+      yield* TestClock.adjust("55 minutes")
+      expect(requests).toHaveLength(0)
+    }
   }),
 )
 

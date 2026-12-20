@@ -11,8 +11,12 @@ import {
   type Usage,
 } from "@opencode/ai/effect"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
+import { Money } from "@opencode/schema/money"
 import type { SessionError } from "@opencode/schema/session-error"
+import { TokenUsage } from "@opencode/schema/token-usage"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { isRecord } from "@opencode/util/record"
+import { eq, sql } from "drizzle-orm"
 import {
   Cause,
   Clock,
@@ -24,7 +28,9 @@ import {
   Fiber,
   FiberMap,
   Layer,
+  Option,
   Result,
+  Schema,
   Scope,
   Stream,
 } from "effect"
@@ -34,6 +40,8 @@ import { Database } from "../database/database.js"
 import { aiClient } from "../effect/app-node-platform.js"
 import { Flag } from "../flag.js"
 import { Job } from "../job.js"
+import type { KV } from "../kv.js"
+import { KVTable } from "../kv/sql.js"
 import { Model } from "../model.js"
 import { State } from "../state.js"
 import { Token } from "../util/token.js"
@@ -43,7 +51,7 @@ import { SessionCompactionSubagents } from "./compaction-subagents.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
-import type { SessionMessage } from "./message.js"
+import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
@@ -139,6 +147,7 @@ type Background = {
 /** A background summary of everything before `keepID`, held until automatic compaction is due. */
 type Precomputed = {
   idle?: IdleWindow
+  readonly token?: symbol
   readonly firstID: SessionMessage.ID | undefined
   readonly keepID: SessionMessage.ID
   /** The longest tail since `keepID` that compaction still accepts beside this summary. */
@@ -146,7 +155,51 @@ type Precomputed = {
   /** Background summaries that failed since the last compaction, this one included once it has. */
   readonly failures: number
   readonly usage: SessionUsage.Recorded[]
-  readonly fiber: Fiber.Fiber<Result, Failure>
+  readonly fiber?: Fiber.Fiber<Result, Failure>
+  readonly result?: Result
+}
+
+const PersistedIdle = Schema.Struct({
+  idle: Schema.Struct({
+    id: SessionMessage.ID,
+    start: Schema.Number,
+    expires: Schema.Number,
+  }),
+  firstID: Schema.optional(SessionMessage.ID),
+  keepID: SessionMessage.ID,
+  tailLimit: Schema.Number,
+  result: Schema.Struct({
+    text: Schema.String,
+    metadata: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  }),
+  usage: Schema.Array(
+    Schema.Struct({
+      cost: Money.USD,
+      tokens: TokenUsage.Info,
+    }),
+  ),
+})
+const decodePersistedIdle = Schema.decodeUnknownOption(PersistedIdle)
+const decodedKV = sql<string>`${KVTable.value}`.mapWith(Option.liftThrowable(KVTable.value.mapFromDriverValue))
+
+export const idleKVKey = (sessionID: SessionSchema.ID) => `idle-compaction:${sessionID}`
+
+const activeBackground = new Map<SessionSchema.ID, { readonly token: symbol; readonly directory: string }>()
+
+/** Background compaction summaries currently executing in this process. */
+export const activeBackgroundCompactions = () =>
+  Array.from(activeBackground, ([sessionID, entry]) => ({ sessionID, directory: entry.directory }))
+
+const settled = (held: Precomputed): Exit.Exit<Result, Failure> | undefined =>
+  held.result !== undefined ? Exit.succeed(held.result) : held.fiber?.pollUnsafe()
+
+const scriptitMetadata = (session: SessionContext.Loaded["session"]) =>
+  isRecord(session.metadata?.scriptit) ? session.metadata.scriptit : undefined
+
+const parseMaxDelayMs = (value: string | undefined) => {
+  if (!value) return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : undefined
 }
 
 const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
@@ -301,6 +354,74 @@ export const layer = Layer.effect(
     const precomputed = new Map<SessionSchema.ID, Precomputed>()
     const timers = yield* FiberMap.make<SessionSchema.ID>()
 
+    yield* bus.subscribe(SessionEvent.Deleted).pipe(
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          const sessionID = event.data.sessionID
+          yield* FiberMap.remove(timers, sessionID)
+          const existing = precomputed.get(sessionID)
+          precomputed.delete(sessionID)
+          if (existing?.fiber) yield* Fiber.interrupt(existing.fiber)
+        }),
+      ),
+      Effect.forkIn(scope, { startImmediately: true }),
+    )
+
+    const clearPersisted = (sessionID: SessionSchema.ID) =>
+      db.delete(KVTable).where(eq(KVTable.key, idleKVKey(sessionID))).run().pipe(Effect.orDie, Effect.asVoid)
+
+    const writePersisted = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, entry: Precomputed, result: Result) {
+      if (!entry.idle || result.native !== undefined) return
+      const now = yield* Clock.currentTimeMillis
+      const value = {
+        idle: entry.idle,
+        ...(entry.firstID !== undefined ? { firstID: entry.firstID } : {}),
+        keepID: entry.keepID,
+        tailLimit: entry.tailLimit,
+        result: {
+          text: result.text,
+          ...(result.metadata !== undefined ? { metadata: result.metadata } : {}),
+        },
+        usage: entry.usage,
+      } as KV.Value
+      yield* db
+        .insert(KVTable)
+        .values({ key: idleKVKey(sessionID), value, time_created: now, time_updated: now })
+        .onConflictDoUpdate({ target: KVTable.key, set: { value, time_updated: now } })
+        .run()
+        .pipe(Effect.orDie)
+    })
+
+    const hydratePersisted = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      const row = yield* db
+        .select({ value: decodedKV })
+        .from(KVTable)
+        .where(eq(KVTable.key, idleKVKey(sessionID)))
+        .get()
+        .pipe(Effect.orDie)
+      if (!row) return undefined
+      const decoded = Option.flatMap(row.value, decodePersistedIdle)
+      if (Option.isNone(decoded)) {
+        yield* clearPersisted(sessionID)
+        return undefined
+      }
+      const saved = decoded.value
+      const hydrated: Precomputed = {
+        idle: { ...saved.idle },
+        firstID: saved.firstID,
+        keepID: saved.keepID,
+        tailLimit: saved.tailLimit,
+        failures: 0,
+        usage: [...saved.usage],
+        result: {
+          text: saved.result.text,
+          ...(saved.result.metadata !== undefined ? { metadata: saved.result.metadata } : {}),
+        },
+      }
+      precomputed.set(sessionID, hydrated)
+      return hydrated
+    })
+
     const state = State.create<Settings, Editor>({
       name: "session-compaction",
       initial: () => ({ auto: true, keep: 15_000, background: true }),
@@ -338,6 +459,8 @@ export const layer = Layer.effect(
     const idleAnchor = Effect.fnUntraced(function* (context: SessionContext.Loaded) {
       const settings = state.get()
       if (!settings.auto || !settings.background || context.session.parentID) return
+      const scriptit = scriptitMetadata(context.session)
+      if (scriptit?.kind === "block" || scriptit?.kind === "run") return
       if (context.model.compaction?.type === "native") return
       const anchor = context.messages.findLast((message) => message.type === "assistant")
       if (!anchor?.tokens || !hasMeasuredPrompt(anchor, context.model.ref)) return
@@ -355,16 +478,28 @@ export const layer = Layer.effect(
       yield* FiberMap.remove(timers, sessionID)
       const settings = state.get()
       // A cold resume is opportunistic. Never wait or pay for a fallback.
-      const held = precomputed.get(sessionID)
+      const held = precomputed.get(sessionID) ?? (yield* hydratePersisted(sessionID))
       if (!held?.idle || (yield* Clock.currentTimeMillis) < held.idle.expires) return false
-      const ready = held.fiber.pollUnsafe()
-      if (!ready || Exit.isFailure(ready)) return false
+      const ready = settled(held)
+      if (!ready) return false
+      if (Exit.isFailure(ready)) {
+        precomputed.delete(sessionID)
+        yield* clearPersisted(sessionID)
+        return false
+      }
       const context = yield* load
-      if ((yield* idleAnchor(context)) !== held.idle.id) return false
+      if ((yield* idleAnchor(context)) !== held.idle.id) {
+        if (heldIndex(held, context) < 0) {
+          precomputed.delete(sessionID)
+          yield* clearPersisted(sessionID)
+        }
+        return false
+      }
 
       const model = yield* selectModel(context, settings.buffer, false)
       const trigger = { reason: "auto" as const, context: model.context }
       precomputed.delete(sessionID)
+      yield* clearPersisted(sessionID)
       const result = yield* usePrecomputed(trigger, held, model.cap, false)
       if (!result) return false
       yield* Effect.gen(function* () {
@@ -386,8 +521,9 @@ export const layer = Layer.effect(
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
       )
         return { status: "skipped" }
-      const held = precomputed.get(context.session.id)
+      const held = precomputed.get(context.session.id) ?? (yield* hydratePersisted(context.session.id))
       precomputed.delete(context.session.id)
+      yield* clearPersisted(context.session.id)
       const native = context.model.compaction?.type === "native"
       const model = yield* selectModel(context, settings.buffer, native)
       // The provider just rejected this context, so the estimate ran low; the first attempt already aims below it.
@@ -445,6 +581,7 @@ export const layer = Layer.effect(
       if (total(estimate) >= ceiling - Math.min(PRECOMPUTE_LEAD, (ceiling - cycleStart) / 2))
         return yield* startSummary(context, window)
       if (!window) return
+      if (window.start <= (yield* Clock.currentTimeMillis)) return yield* startSummary(context, window, true)
       // Reload history when the timer fires rather than holding hundreds of thousands of tokens in memory.
       yield* FiberMap.run(timers, context.session.id, prepareIdle({ ...context, messages: [] }, window))
     })
@@ -454,13 +591,16 @@ export const layer = Layer.effect(
       request: NonNullable<Preparation["idle"]>,
     ) {
       const lifetime = request.ttl ?? context.model.cache?.ttl
-      // With no cache signal, time inactivity instead. Don't change the normal background cache-age guard.
-      const ttl = cacheLifetime(lifetime ?? "1h")
+      // Fail closed when neither the provider nor the model reports a prompt-cache lifetime.
+      if (!lifetime) return
+      const ttl = cacheLifetime(lifetime)
       if (ttl < 30 * 60_000) return
       const id = yield* idleAnchor(context)
       if (!id) return
-      const start = lifetime ? request.started : yield* Clock.currentTimeMillis
-      return { id, start: start + ttl * 0.9, expires: start + ttl }
+      const trigger = scriptitMetadata(context.session)?.kind === "auto"
+      const maxDelay = parseMaxDelayMs(process.env.OPENCODE_IDLE_COMPACTION_MAX_DELAY_MS)
+      const delay = trigger ? 0 : maxDelay !== undefined ? Math.min(ttl * 0.9, maxDelay) : ttl * 0.9
+      return { id, start: request.started + delay, expires: request.started + ttl }
     })
 
     const prepareIdle = Effect.fnUntraced(function* (context: SessionContext.Loaded, window: IdleWindow) {
@@ -489,14 +629,17 @@ export const layer = Layer.effect(
       if (anchorIndex <= 0 || anchor?.type !== "assistant" || !anchor.tokens) return
 
       const sessionID = context.session.id
-      const existing = precomputed.get(sessionID)
-      const exit = existing?.fiber.pollUnsafe()
+      const existing = precomputed.get(sessionID) ?? (yield* hydratePersisted(sessionID))
+      const exit = existing ? settled(existing) : undefined
       const failed = exit !== undefined && Exit.isFailure(exit)
       const failures = (existing?.failures ?? 0) + (failed ? 1 : 0)
       if (existing) {
         const index = heldIndex(existing, context)
         if (index >= 0 && !failed && tailTokens(context, index) <= existing.tailLimit) {
-          if (window) existing.idle = window
+          if (window) {
+            existing.idle = window
+            if (exit && Exit.isSuccess(exit)) yield* writePersisted(sessionID, existing, exit.value)
+          }
           return
         }
         // Summarizing up to the same response again would repeat the same request.
@@ -506,8 +649,9 @@ export const layer = Layer.effect(
           keepID: existing.keepID,
           reason: index < 0 ? "history changed" : failed ? "failed" : "fell behind",
         })
-        yield* Fiber.interrupt(existing.fiber)
+        if (existing.fiber) yield* Fiber.interrupt(existing.fiber)
         precomputed.delete(sessionID)
+        yield* clearPersisted(sessionID)
       }
       // After a model switch nothing is cached for the new model yet; wait until its first response has written it.
       if (anchor.model.id !== context.model.ref.id || anchor.model.variant !== context.model.ref.variant) return
@@ -519,15 +663,28 @@ export const layer = Layer.effect(
 
       const model = yield* selectModel(context, settings.buffer, false)
       const usage: SessionUsage.Recorded[] = []
+      const token = Symbol("background-compaction")
+      const directory = context.session.location.directory
+      activeBackground.set(sessionID, { token, directory })
       const fiber = yield* summarize({ reason: "auto", context: model.context }, model.cap, settings.keep, {
         messages: context.messages.slice(0, anchorIndex),
         idle,
         usage: (recorded) => usage.push(recorded),
       }).pipe(
+        Effect.tap((result) => {
+          const current = precomputed.get(sessionID)
+          if (current?.token !== token) return Effect.void
+          return writePersisted(sessionID, current, result)
+        }),
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.void
             : Effect.logWarning("background compaction failed", { sessionID, keepID: anchor.id, cause }),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (activeBackground.get(sessionID)?.token === token) activeBackground.delete(sessionID)
+          }),
         ),
         Effect.withSpan("SessionCompaction.background", {
           attributes: { "session.id": sessionID, "compaction.keep_id": anchor.id },
@@ -536,6 +693,7 @@ export const layer = Layer.effect(
       )
       precomputed.set(sessionID, {
         idle: window,
+        token,
         firstID: context.messages[0]?.id,
         keepID: anchor.id,
         tailLimit: tailLimit(model.cap),
@@ -565,13 +723,20 @@ export const layer = Layer.effect(
           keepID: held.keepID,
           reason: native ? "native compaction" : index < 0 ? "history changed" : "tail too long",
         })
-        yield* Fiber.interrupt(held.fiber)
+        if (held.fiber) yield* Fiber.interrupt(held.fiber)
         return undefined
       }
 
-      const pending = held.fiber.pollUnsafe() === undefined
+      const pending = settled(held) === undefined
       const waitStarted = yield* Clock.currentTimeMillis
-      const exit = yield* Fiber.await(held.fiber).pipe(Effect.onInterrupt(() => Fiber.interrupt(held.fiber)))
+      const fiber = held.fiber
+      const exit =
+        held.result !== undefined
+          ? Exit.succeed(held.result)
+          : fiber
+            ? yield* Fiber.await(fiber).pipe(Effect.onInterrupt(() => Fiber.interrupt(fiber)))
+            : undefined
+      if (!exit) return undefined
       yield* Effect.annotateCurrentSpan({
         "compaction.background.pending": pending,
         "compaction.background.wait_ms": (yield* Clock.currentTimeMillis) - waitStarted,

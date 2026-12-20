@@ -178,6 +178,13 @@ test("scriptit server accepts only the explicit configuration source", async () 
         },
       ],
     }
+    const bgURL = new URL("/scriptit/internal/bg-compacting", url)
+    expect((await fetch(bgURL)).status).toBe(401)
+    expect((await fetch(bgURL, { method: "POST", headers: { authorization: "Basic " + btoa(`opencode:${password}`) } })).status).toBe(405)
+    const bg = await fetch(bgURL, { headers: { authorization: "Basic " + btoa(`opencode:${password}`) } })
+    expect(bg.status).toBe(200)
+    expect(await bg.json()).toEqual({ sessions: [] })
+
     const convertURL = new URL("/scriptit/internal/v1-transform", url)
     expect((await fetch(convertURL, { method: "POST", body: JSON.stringify(source) })).status).toBe(401)
     const converted = await fetch(convertURL, {

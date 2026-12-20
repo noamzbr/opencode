@@ -25,6 +25,7 @@ import { RipgrepBinary } from "@opencode/core/ripgrep/binary"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { BlockTree } from "@opencode/core/session/block-tree"
+import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -75,7 +76,19 @@ export const create = Effect.fnUntraced(function* (options: Options) {
     { overrides: overrides(options.configFile, plugins) },
   ).pipe(Effect.provideService(Layer.CurrentMemoMap, Layer.makeMemoMapUnsafe()))
   return async (request: Request) => {
-    if (new URL(request.url).pathname !== "/scriptit/internal/v1-transform") return handler(request)
+    const pathname = new URL(request.url).pathname
+    if (pathname === "/scriptit/internal/bg-compacting") {
+      if (request.method !== "GET") return new Response(null, { status: 405 })
+      if (request.headers.get("authorization") !== `Basic ${btoa(`opencode:${options.password}`)}`)
+        return new Response(null, { status: 401 })
+      return Response.json({
+        sessions: SessionCompaction.activeBackgroundCompactions().map((entry) => ({
+          sessionId: entry.sessionID,
+          directory: entry.directory,
+        })),
+      })
+    }
+    if (pathname !== "/scriptit/internal/v1-transform") return handler(request)
     if (request.method !== "POST") return new Response(null, { status: 405 })
     if (request.headers.get("authorization") !== `Basic ${btoa(`opencode:${options.password}`)}`)
       return new Response(null, { status: 401 })
